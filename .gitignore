@@ -1,0 +1,12 @@
+
+.venv/
+__pycache__/
+*.pyc
+.env
+runs/
+*.pt
+*.mp4
+*.avi
+*.mov
+*.csv
+.DS_Store
