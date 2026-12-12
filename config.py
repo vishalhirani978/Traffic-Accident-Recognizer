@@ -1,62 +1,96 @@
+# Traffic Accident Recognizer — Configuration
+# All tunable parameters live in this file.
+#
+# IMPORTANT NOTE ON TUNING:
+# Speed, deceleration, and distance thresholds below are measured in pixels
+# (pixels/sec and pixels/sec^2). Because pixel distances depend on video
+# resolution, camera height, and viewing angle, you MUST re-tune these
+# values for each new camera or video source.
 
-# Source and model
-SOURCE = "vidoes/video1.mp4"
+# --- Source and model ---
+# Video file path, webcam index (e.g. 0), or RTSP/HTTP stream URL
+SOURCE = "vidoes/rearend (3).mp4"
 MODEL = "yolo26n.pt"
-DEVICE = "cpu"
-CONF = 0.20
+# "auto" selects GPU ("0") if CUDA is available, otherwise "cpu"
+DEVICE = "auto"
+# Inference image size (640 targets >=10 FPS on CPU with yolo26n.pt)
+IMGSZ = 640
+# Tracker config: "bytetrack.yaml" (fast, handles low-contrast CCTV) or "botsort.yaml"
+TRACKER = "bytetrack.yaml"
+CONF = 0.25
 DEFAULT_FPS = 25
 
+# COCO vehicle classes to track (verified against loaded model at startup)
 VEHICLE_CLASSES = ["car", "motorcycle", "bus", "truck"]
 
-# Display
+# Live stream reconnection settings
+RECONNECT_ATTEMPTS = 5
+RECONNECT_DELAY = 2.0
+
+# --- Display and recording ---
 SHOW_WINDOW = True
 SAVE_FULL_VIDEO = False
 
-# Tracking history
+# --- Tracking history ---
 SMOOTHING_FRAMES = 5
+# Must be at least STALL_SECONDS so stalled-vehicle detection has full history
 HISTORY_SECONDS = 15
 MIN_TRACK_FRAMES = 10
 TRACK_TIMEOUT_SECONDS = 2
 
-# Movement thresholds (pixels per second)
+# --- Movement thresholds (pixels per second / second^2) ---
 MIN_MOVING_SPEED = 40
 STOP_SPEED = 5
 MAX_DECEL = 120
 
-# Collision detection
+# --- Collision detection ---
 COLLISION_IOU = 0.3
 PRE_EVENT_WINDOW = 1.0
 POST_EVENT_WINDOW = 1.5
 
-# Sudden stop and abnormal movement
+# --- Sudden stop and abnormal movement ---
 SUDDEN_STOP_WINDOW = 1.0
 DIRECTION_CHANGE_DEG = 60
 DIRECTION_WINDOW = 0.7
 
-# Stalled vehicle
+# --- Stalled vehicle ---
 STALL_SECONDS = 10
 
-# Event handling
+# --- Event handling and outputs ---
 EVENT_COOLDOWN_SECONDS = 10
+ALERT_DISPLAY_SECONDS = 3.0
 CLIP_PRE_SECONDS = 5
 CLIP_POST_SECONDS = 5
-
-# Output folders
+# --- Output folders ---
 OUTPUT_DIR = "outputs"
 
-# Lane regions
-# Coordinates are examples only.
-# Replace them with points from your actual video.
+# --- Phase 2: Confirmation Model (optional) ---
+# Set ENABLE_CONFIRMATION_MODEL = True after fine-tuning a YOLO accident model
+# with train_accident_model.py and setting CONFIRMATION_MODEL_PATH.
+ENABLE_CONFIRMATION_MODEL = False
+CONFIRMATION_MODEL_PATH = "models/accident_best.pt"
+CONFIRM_CONF = 0.35
+CONFIRM_IMGSZ = 640
+# Class names (or substrings) in the confirmation model that indicate an accident
+CONFIRM_CLASSES = ["accident", "crash", "collision"]
+# Minimum frames around the rule event that must match CONFIRM_CLASSES to confirm
+CONFIRM_MIN_HITS = 2
+# Sample every Nth frame from the event clip window for fast CPU confirmation
+CONFIRM_FRAME_STRIDE = 3
+# If True, only confirmed events are saved/alerted; if False, all rule events are kept
+REQUIRE_MODEL_CONFIRMATION = False
+
+# --- Phase 2: Telegram Alerts (optional) ---
+# Bot token and chat ID MUST be set in environment variables (never hardcoded here).
+ENABLE_TELEGRAM_ALERTS = False
+TELEGRAM_TOKEN_ENV = "TELEGRAM_BOT_TOKEN"
+TELEGRAM_CHAT_ID_ENV = "TELEGRAM_CHAT_ID"
+# If True, send Telegram alerts only for events confirmed by the Phase 2 model
+ALERT_ONLY_CONFIRMED = False
+
+# --- Lane regions ---
+# Dictionary mapping region names to polygon point lists [(x, y), ...].
+# Run `python define_regions.py` to click and generate coordinates for your video.
 REGIONS = {
-    "lane_1": [
-        (339, 715), (487, 370), (615, 101), (719, 35),
-        (731, 51), (793, 177), (894, 364), (1215, 599),
-        (1277, 699), (339, 716)
-    ],
-    "lane_2": [
-        (16, 714), (400, 279), (524, 133), (572, 76),
-        (553, 67), (532, 64), (498, 73), (481, 77),
-        (441, 84), (391, 110), (106, 264), (4, 314),
-        (14, 715)
-    ]
+    "lane_1": [(4, 196), (155, 130), (306, 27), (337, 6), (811, 1), (1123, 1), (1272, 4), (1275, 276), (1275, 439), (1180, 537), (1050, 647), (949, 704), (918, 718), (405, 716), (14, 716), (3, 716), (3, 193)],
 }

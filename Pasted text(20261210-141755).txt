@@ -1,0 +1,148 @@
+Traffic Accident Recognizer — Project Specification
+Version 1.0 · December 2026 · Companion document to the AI coding prompt
+1. Purpose of this document
+This document defines exactly what the Traffic Accident Recognizer must do, how it must be built, and how success will be measured. It is written to be given to an AI coding assistant (Claude, Gemini, or similar) together with the coding prompt, so the assistant has one fixed source of truth and does not have to guess.
+Rules for whoever reads this document:
+• If this document and your own assumptions disagree, this document wins.
+• If something here is unclear, contradictory, or technically impossible, stop and ask before writing code.
+• Do not add features that are not described here unless the project owner asks for them.
+2. Project summary
+The system analyzes road traffic video (a recorded file or a live camera stream), detects and tracks vehicles, counts how many vehicles are in each user-defined lane region, and flags events that may indicate an accident: collisions, sudden stops, abnormal movement, and stalled vehicles. For every flagged event it saves a short video clip and writes a log entry.
+The project is built in two phases. Phase 1 (rule-based detection) is the required core. Phase 2 (a trained confirmation model and alerts) is optional and is only started after Phase 1 works.
+3. Reference baseline: Ultralytics region counting
+The starting point is the official Ultralytics guide: https://docs.ultralytics.com/guides/region-counting
+Facts confirmed from that guide (as of December 2026), which the code must respect:
+• The guide uses the RegionCounter class from ultralytics.solutions, with the model file yolo26n.pt (larger variants such as yolo26s.pt also exist).
+• Regions are passed with the region argument, either as a single list of (x, y) points or as a dictionary that maps region names to point lists. Each region needs at least 3 points.
+• RegionCounter runs detection and tracking internally and accepts tracking arguments such as tracker, conf, iou, classes, device, and imgsz.
+• An object is counted in a region when the center of its bounding box lies inside that region's polygon.
+• Counts reset every frame. The number shown is current occupancy (how many vehicles are inside right now), not a running total. Cumulative line-crossing counts belong to a different class, ObjectCounter.
+• Each call returns a results object with plot_im (the annotated frame), region_counts (a dictionary of region name to count), and total_tracks (number of tracked objects).
+The assistant must re-check these facts against the installed Ultralytics version, because the library changes frequently. If anything differs, report the difference before coding.
+4. Key design decision: use direct tracking, not RegionCounter alone
+The RegionCounter results object provides counts and an annotated image, but the guide does not document access to each vehicle's bounding box and track ID. Accident detection needs exactly that per-vehicle data, frame by frame.
+Therefore the required architecture is:
+1.  Load the YOLO26 model with ultralytics.YOLO and call its tracking mode on each frame with persistent tracking enabled, so every vehicle keeps the same track ID across frames.
+2.  From each frame's results, read every vehicle's bounding box, class, confidence, and track ID.
+3.  Implement region counting in our own code using the same rule as the guide: a vehicle belongs to a region when its box center is inside the region polygon (for example using OpenCV's point-in-polygon test).
+4.  Feed the per-vehicle data into the accident event rules (Section 7).
+This avoids running the model twice per frame. If the assistant finds a documented way to get per-track boxes and IDs directly from RegionCounter, it may propose that instead, but must cite where it is documented.
+5. Scope
+In scope for Phase 1:
+• Vehicle detection and tracking on video files and live streams.
+• Per-region (per-lane) live vehicle counts.
+• Four rule-based event types: collision, sudden stop, abnormal movement, stalled vehicle.
+• On-screen visualization, video clip saving, CSV logging, console messages.
+• A single configuration section for all settings.
+Out of scope for Phase 1:
+• Real-world speed in km/h (the camera is not calibrated).
+• Training any custom model.
+• Sending notifications (Telegram, SMS, email).
+• Web dashboards or databases.
+• Identifying vehicles by number plate.
+6. Environment and dependencies
+• Language: Python 3.9 or newer (the project owner will state the exact version).
+• Required libraries: ultralytics, opencv-python, numpy. Any additional library must be justified.
+• Model: yolo26n.pt by default (fastest). The model name must be a single configuration value so it can be swapped for a larger model.
+• Hardware: must run on CPU; uses a GPU automatically if available. The device setting must be configurable.
+• Pre-trained model classes are COCO. The vehicle classes to keep are car (2), motorcycle (3), bus (5), and truck (7). The assistant must verify these indices against the loaded model's class names at startup rather than trusting them blindly, and print the mapping it uses.
+7. Functional requirements
+7.1 Input
+• Accept a video file path, a webcam index, or an RTSP/HTTP stream URL from the configuration.
+• Read the source's frame rate. If it is missing or zero, fall back to a configured default (for example 25 FPS) and print a warning.
+• Use frame timestamps (frame index divided by FPS for files; wall-clock time for live streams) for all time-based rules.
+7.2 Detection and tracking
+• Run tracking on every frame with persistent IDs.
+• Keep only the vehicle classes listed in Section 6.
+• Ignore detections below the configured confidence threshold.
+• Handle frames with no detections without errors.
+7.3 Per-vehicle history
+For each track ID, store a rolling history covering the last few seconds: timestamp, bounding box, box center, and class. Remove a track's history when it has not been seen for a configured time.
+Derived values, computed from smoothed positions:
+• Smoothed center: the average of the last N centers (N is configurable) to reduce detection jitter.
+• Speed (pixels per second): distance between smoothed centers divided by the time between them.
+• Heading (degrees): direction of movement computed with atan2 from the change in smoothed center position. Only computed when the vehicle is moving above the minimum speed, because heading is meaningless for a stationary box.
+A track must exist for a minimum number of frames before any rule can fire for it, to avoid false alarms from brief misdetections.
+7.4 Regions (lanes)
+• Regions are defined in the configuration as a dictionary of name to list of (x, y) points, matching the style of the Ultralytics guide.
+• Each region is drawn in its own color with its live count, like the original example.
+• Provide a small helper script or mode that opens the first frame of the video and lets the user click points to define regions, then prints them in the correct format for the configuration.
+7.5 Event rules
+Each rule below is required. All numeric limits come from the configuration (Section 8).
+Collision: Two vehicles' boxes overlap with IoU above the collision threshold, at least one of them was moving above the minimum moving speed during the pre-event window, and both are below the stop speed within the post-event window. Report both track IDs.
+Sudden stop: A vehicle's speed falls from above the minimum moving speed to below the stop speed within the sudden-stop window. Ordinary slowing in a queue should not trigger it, so the rule must also require that the drop happens faster than the configured deceleration limit.
+Abnormal movement: A vehicle moving above the minimum moving speed changes heading by more than the configured angle within the direction-change window.
+Stalled vehicle: A vehicle stays below the stop speed inside a lane region for longer than the stall time, while the average speed of other vehicles in the same region stays above the minimum moving speed (this separates a broken-down car from a normal traffic jam).
+Shared requirements for all rules:
+• Each event gets a simple score between 0 and 1 showing how strongly the rule was exceeded, so events can be sorted.
+• A cooldown prevents the same event type for the same track ID(s) from being reported again within the cooldown time.
+• Rules must be written as separate, small functions so each can be tested and tuned on its own.
+7.6 Outputs when an event fires
+• Visual: a red box around the involved vehicle(s) with the event type and score shown above it, kept on screen for a few seconds.
+• Video clip: a clip covering a configured number of seconds before and after the event, using a rolling frame buffer, saved as an MP4 file in the clips folder. File name format: YYYYMMDD_HHMMSS_eventtype_trackIDs.mp4.
+• CSV log: one row per event, appended to the log file, with these columns in order: timestamp, frame_index, event_type, track_ids, classes, region, score, clip_file.
+• Console: one clear line per event, for example [12:04:33] COLLISION tracks 14 & 22 in lane_2 (score 0.81) -> clip saved.
+7.7 Normal display
+• Show the annotated video live when display is enabled, with region outlines, per-region counts, vehicle boxes with class and track ID, and an on-screen FPS counter.
+• Pressing q stops processing cleanly.
+• Optionally save the full annotated output video (configurable).
+8. Configuration
+All settings live in one clearly commented configuration section or file. The values below are starting points that must be tuned per camera; they are not guaranteed to be correct.
+Source and model: SOURCE (video path, webcam index, or stream URL), MODEL (default yolo26n.pt), DEVICE (cpu, 0, or auto), CONF (default 0.35), VEHICLE_CLASSES (default car, motorcycle, bus, truck), DEFAULT_FPS (default 25).
+Tracking history: SMOOTHING_FRAMES (default 5), HISTORY_SECONDS (default 3), MIN_TRACK_FRAMES before rules apply (default 10), TRACK_TIMEOUT_SECONDS (default 2).
+Speed: MIN_MOVING_SPEED in pixels per second (default 40), STOP_SPEED in pixels per second (default 5), MAX_DECEL in pixels per second squared for sudden stops (default 120).
+Collision: COLLISION_IOU (default 0.3), PRE_EVENT_WINDOW in seconds (default 1.0), POST_EVENT_WINDOW in seconds (default 1.5).
+Sudden stop and movement: SUDDEN_STOP_WINDOW in seconds (default 1.0), DIRECTION_CHANGE_DEG (default 60), DIRECTION_WINDOW in seconds (default 0.7).
+Stalled vehicle: STALL_SECONDS (default 10).
+Events and outputs: EVENT_COOLDOWN_SECONDS (default 10), CLIP_PRE_SECONDS (default 5), CLIP_POST_SECONDS (default 5), OUTPUT_DIR (default outputs/), SHOW_WINDOW (default true), SAVE_FULL_VIDEO (default false).
+Regions: REGIONS, a dictionary of lane name to point list.
+Pixel-based speeds depend on video resolution and camera distance, so the code comments must explain that these numbers must be re-tuned for each new camera.
+9. Project structure
+The code should be split into a few small, readable files:
+• config.py: every setting from Section 8.
+• main.py: opens the source, runs the frame loop, ties everything together.
+• tracking.py: model loading, running tracking, and per-vehicle history (Section 7.3).
+• regions.py: polygon tests, per-region counts, and drawing.
+• events.py: the four event rules, scoring, and cooldown.
+• outputs.py: frame buffer, clip saving, CSV logging, and console messages.
+• define_regions.py: helper to click and print region points.
+• requirements.txt: pinned library versions.
+• README.md: install steps, how to run, how to define regions, and how to tune thresholds.
+Output folders outputs/clips/ and outputs/logs/ are created automatically if missing.
+10. Non-functional requirements
+• Readability: simple English comments on every important block; no unnecessary abstractions.
+• Robustness: clear error messages when the video cannot be opened, when a stream disconnects (try to reconnect a configured number of times), or when the model file cannot be loaded.
+• Performance: target at least 10 FPS on a mid-range laptop CPU with yolo26n.pt at 640 image size; report the measured FPS on screen.
+• Reproducibility: pinned versions in requirements.txt and exact run commands in the README.
+11. Known limitations (must be stated honestly)
+• The camera sees in 2D, so boxes can overlap without a real collision, especially from low or side camera angles. A high, overhead angle works best.
+• Dense traffic, heavy occlusion, night footage, rain, and low resolution all increase false alarms and missed events.
+• Pre-trained COCO models do not know local vehicles such as rickshaws or Qingqis and may misclassify or miss them.
+• Track IDs can switch when vehicles cross or are hidden, which can break the rules.
+• Rule-based detection flags suspicious events; it does not prove an accident happened. A human must review every clip.
+12. Testing and acceptance criteria
+Test videos the project owner should prepare:
+• Normal free-flowing traffic (should produce no events).
+• Heavy, slow traffic and queues (should produce no collision or sudden-stop events).
+• A few real crash videos with a clear camera view (should produce events).
+• A video with a vehicle parked or broken down in a lane (should produce a stalled-vehicle event).
+Phase 1 is accepted when:
+• The program runs end to end on a video file without crashing, using the documented install and run commands.
+• Per-region counts appear and match a manual count on sample frames.
+• On the normal-traffic test video, false alarms are rare enough to review by hand (target: no more than one per five minutes after tuning).
+• On the crash test videos, most crashes produce at least one event with a saved clip and CSV row.
+• Every event produces a correctly named clip, a correct CSV row, and a console line.
+• Changing a threshold in the configuration changes behavior without editing any other file.
+The assistant must never claim the code was tested unless it actually ran it, and must give a step-by-step checklist the project owner can follow to test it.
+13. Phase 2 (optional, only on request)
+• Confirmation model: fine-tune a YOLO model on a public accident dataset (for example, search Roboflow Universe for accident detection datasets, or research datasets such as CCD or DoTA). The assistant must not invent dataset links; it should explain what to search for, how to check the label format, how to train with Ultralytics, and how to run the model only on frames around a rule-based event to confirm it.
+• Alerts: send a message (for example via a Telegram bot) with the event type, time, and a snapshot when an event is confirmed. Bot tokens must be read from environment variables, never written in the code.
+• Local vehicles: collect and label footage containing rickshaws, Qingqis, and motorcycles to improve detection on Pakistani roads.
+14. Glossary
+• Bounding box: the rectangle drawn around a detected object.
+• Track ID: a number the tracker gives to one vehicle and keeps across frames.
+• IoU (Intersection over Union): how much two boxes overlap, from 0 (no overlap) to 1 (identical).
+• Region: a polygon drawn on the video, usually one per lane.
+• Occupancy: how many vehicles are inside a region in the current frame.
+• FPS: frames per second, both of the video and of processing speed.
+• Cooldown: a waiting period after an event during which the same event is not reported again.
