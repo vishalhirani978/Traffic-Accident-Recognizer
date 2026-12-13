@@ -41,7 +41,7 @@ TRACK_TIMEOUT_SECONDS = 2
 # --- Movement thresholds (pixels per second / second^2) ---
 MIN_MOVING_SPEED = 40
 STOP_SPEED = 5
-MAX_DECEL = 120
+MAX_DECEL = 85
 
 # --- Collision detection ---
 COLLISION_IOU = 0.3
@@ -92,5 +92,5 @@ ALERT_ONLY_CONFIRMED = False
 # Dictionary mapping region names to polygon point lists [(x, y), ...].
 # Run `python define_regions.py` to click and generate coordinates for your video.
 REGIONS = {
-    "lane_1": [(4, 196), (155, 130), (306, 27), (337, 6), (811, 1), (1123, 1), (1272, 4), (1275, 276), (1275, 439), (1180, 537), (1050, 647), (949, 704), (918, 718), (405, 716), (14, 716), (3, 716), (3, 193)],
+    "lane_1": [(3, 203), (235, 96), (313, 41), (346, 1), (1272, 2), (1275, 259), (1274, 512), (1279, 719), (443, 716), (5, 714), (4, 201)],
 }
