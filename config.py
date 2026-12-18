@@ -40,13 +40,44 @@ TRACK_TIMEOUT_SECONDS = 2
 
 # --- Movement thresholds (pixels per second / second^2) ---
 MIN_MOVING_SPEED = 40
-STOP_SPEED = 5
+STOP_SPEED = 20
 MAX_DECEL = 85
 
 # --- Collision detection ---
+# Strong collision: boxes overlap this much AND both vehicles stop afterwards.
 COLLISION_IOU = 0.3
 PRE_EVENT_WINDOW = 1.0
 POST_EVENT_WINDOW = 1.5
+
+# --- Rear-end collision refinement ---
+# In a rear-end impact the two boxes often do NOT reach COLLISION_IOU (the lead
+# vehicle is partly occluded) and the vehicles may be pushed forward instead of
+# stopping. The values below add geometric + motion signals so genuine rear-end
+# collisions are still caught without treating every overlap as an accident.
+# A pair is a rear-end candidate only while it is (a) longitudinally close,
+# (b) laterally aligned to the same lane, and (c) closing at a meaningful rate.
+# Lateral offset allowed, as a fraction of the average box size of the pair.
+REAR_END_LATERAL_FACTOR = 0.20
+# Longitudinal gap allowed at contact, as a fraction of the average box size.
+REAR_END_GAP_FACTOR = 0.9
+# The lead vehicle must be slower than this (px/s) to be a rear-end target.
+# A following vehicle passing faster traffic does not qualify.
+REAR_END_LEADER_MAX_SPEED = 40
+# Both vehicles need this much tracked history (seconds) before a rear-end
+# candidate is considered, so early-frame speed noise cannot trigger events.
+REAR_END_MIN_HISTORY_SECONDS = 0.8
+# Minimum closing speed (follower faster than leader) in px/s.
+REAR_END_MIN_CLOSING = 60
+# The follower must itself be moving forward at least this fast (px/s) along
+# the lane; this rejects pairs of slow/jittering vehicles that only appear to
+# close because of detection noise.
+REAR_END_MIN_FOLLOWER_SPEED = 70
+# Minimum sharp deceleration (px/s^2) by the follower or the leader at contact.
+REAR_END_MIN_DECEL = 55
+# Contact geometry must persist this many frames before an event can fire.
+REAR_END_MIN_CONTACT_FRAMES = 3
+# A vehicle at/below this speed is considered "slowed after impact" (px/s).
+REAR_END_SLOW_SPEED = 25
 
 # --- Sudden stop and abnormal movement ---
 SUDDEN_STOP_WINDOW = 1.0
@@ -92,5 +123,6 @@ ALERT_ONLY_CONFIRMED = False
 # Dictionary mapping region names to polygon point lists [(x, y), ...].
 # Run `python define_regions.py` to click and generate coordinates for your video.
 REGIONS = {
-    "lane_1": [(3, 203), (235, 96), (313, 41), (346, 1), (1272, 2), (1275, 259), (1274, 512), (1279, 719), (443, 716), (5, 714), (4, 201)],
+    "lane_1": [(46, 171), (241, 94), (328, 41), (353, 7), (361, 5), (1275, 3), (1276, 428), (1182, 523), (1050, 628), (930, 703), (49, 703), 
+(48, 171)],
 }

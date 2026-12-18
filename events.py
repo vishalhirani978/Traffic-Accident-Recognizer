@@ -13,6 +13,15 @@ from config import (
     MIN_MOVING_SPEED,
     MAX_DECEL,
     EVENT_COOLDOWN_SECONDS,
+    REAR_END_LATERAL_FACTOR,
+    REAR_END_GAP_FACTOR,
+    REAR_END_LEADER_MAX_SPEED,
+    REAR_END_MIN_HISTORY_SECONDS,
+    REAR_END_MIN_CLOSING,
+    REAR_END_MIN_FOLLOWER_SPEED,
+    REAR_END_MIN_DECEL,
+    REAR_END_MIN_CONTACT_FRAMES,
+    REAR_END_SLOW_SPEED,
 )
 from regions import get_vehicle_regions
 
@@ -24,6 +33,7 @@ class EventDetector:
         self.regions = regions or {}
         self.last_event_time = {}
         self.collision_candidates = {}
+        self.rear_end_candidates = {}
 
     def is_on_cooldown(self, event_type, track_ids, timestamp):
         key = (event_type, tuple(sorted(track_ids)))
@@ -160,6 +170,303 @@ class EventDetector:
             return self.calculate_speed(recent)
         return vehicle.get("speed", 0.0)
 
+    def _recent_velocity(self, history, timestamp, window=0.4):
+        """Smoothed velocity vector (px/s) over the last `window` seconds."""
+        points = [
+            item
+            for item in history
+            if timestamp - window <= item["timestamp"] <= timestamp
+        ]
+        if len(points) < 2:
+            return (0.0, 0.0), 0.0
+
+        if len(points) >= 4:
+            midpoint = len(points) // 2
+            p1, t1 = self._mean_point_and_time(points[:midpoint])
+            p2, t2 = self._mean_point_and_time(points[midpoint:])
+        else:
+            p1 = points[0]["center"]
+            t1 = points[0]["timestamp"]
+            p2 = points[-1]["center"]
+            t2 = points[-1]["timestamp"]
+
+        elapsed = t2 - t1
+        if elapsed <= 0:
+            return (0.0, 0.0), 0.0
+
+        vx = (p2[0] - p1[0]) / elapsed
+        vy = (p2[1] - p1[1]) / elapsed
+        return (vx, vy), math.hypot(vx, vy)
+
+    def _deceleration(self, history, timestamp, window=0.4):
+        """Positive value = vehicle lost speed over the last `window` seconds."""
+        points = [
+            item
+            for item in history
+            if timestamp - window <= item["timestamp"] <= timestamp
+        ]
+        if len(points) < 4:
+            return 0.0
+
+        midpoint = len(points) // 2
+        early = points[:midpoint]
+        late = points[midpoint:]
+        if len(early) < 2 or len(late) < 2:
+            return 0.0
+
+        early_speed = self.calculate_speed(early)
+        late_speed = self.calculate_speed(late)
+        early_time = sum(item["timestamp"] for item in early) / len(early)
+        late_time = sum(item["timestamp"] for item in late) / len(late)
+        elapsed = late_time - early_time
+        if elapsed <= 0:
+            return 0.0
+        return (early_speed - late_speed) / elapsed
+
+    def _pair_direction(self, vehicle_a, vehicle_b, timestamp):
+        """Shared travel direction of a pair, or None if neither is moving."""
+        velocity_a, speed_a = self._recent_velocity(vehicle_a["history"], timestamp)
+        velocity_b, speed_b = self._recent_velocity(vehicle_b["history"], timestamp)
+
+        ux = velocity_a[0] + velocity_b[0]
+        uy = velocity_a[1] + velocity_b[1]
+        norm = math.hypot(ux, uy)
+
+        if norm < MIN_MOVING_SPEED * 0.2:
+            if speed_a >= speed_b and speed_a > 0:
+                ux, uy = velocity_a
+            elif speed_b > 0:
+                ux, uy = velocity_b
+            else:
+                return None
+            norm = math.hypot(ux, uy)
+            if norm <= 0:
+                return None
+
+        return (ux / norm, uy / norm)
+
+    def _has_reliable_history(self, vehicle, timestamp):
+        history = vehicle["history"]
+        if len(history) < 6:
+            return False
+        return (timestamp - history[0]["timestamp"]) >= REAR_END_MIN_HISTORY_SECONDS
+
+    def _pair_metrics(self, leader, follower, direction, timestamp):
+        """Longitudinal/lateral geometry and closing speed for an ordered pair."""
+        velocity_leader, _ = self._recent_velocity(leader["history"], timestamp)
+        velocity_follower, _ = self._recent_velocity(follower["history"], timestamp)
+
+        ux, uy = direction
+        leader_along = velocity_leader[0] * ux + velocity_leader[1] * uy
+        follower_along = velocity_follower[0] * ux + velocity_follower[1] * uy
+
+        dx = leader["center"][0] - follower["center"][0]
+        dy = leader["center"][1] - follower["center"][1]
+
+        longitudinal = dx * ux + dy * uy
+        lateral = abs(dx * (-uy) + dy * ux)
+
+        size_leader = max(
+            leader["bbox"][2] - leader["bbox"][0],
+            leader["bbox"][3] - leader["bbox"][1],
+        )
+        size_follower = max(
+            follower["bbox"][2] - follower["bbox"][0],
+            follower["bbox"][3] - follower["bbox"][1],
+        )
+        scale = max(1.0, (size_leader + size_follower) / 2.0)
+
+        return {
+            "longitudinal": longitudinal,
+            "lateral": lateral,
+            "closing": follower_along - leader_along,
+            "leader_along": leader_along,
+            "follower_along": follower_along,
+            "scale": scale,
+        }
+
+    def _detect_rear_end_collisions(self, vehicles, timestamp):
+        """Detect rear-end impacts using proximity, lane alignment and closing motion.
+
+        Unlike the strong collision rule this does not require the boxes to reach
+        COLLISION_IOU or both vehicles to fully stop. It requires a following
+        vehicle to close on a slower lead vehicle in the same lane, contact to
+        persist for several frames, and a sharp deceleration (or the lead track
+        disappearing at impact) to confirm the impact.
+        """
+        events = []
+        confirmed = [v for v in vehicles if v["confirmed"]]
+        vehicle_by_id = {v["track_id"]: v for v in confirmed}
+
+        # 1) Seed / update candidates from currently close, aligned, closing pairs.
+        for vehicle_a, vehicle_b in combinations(confirmed, 2):
+            direction = self._pair_direction(vehicle_a, vehicle_b, timestamp)
+            if direction is None:
+                continue
+
+            projection_a = (
+                vehicle_a["center"][0] * direction[0]
+                + vehicle_a["center"][1] * direction[1]
+            )
+            projection_b = (
+                vehicle_b["center"][0] * direction[0]
+                + vehicle_b["center"][1] * direction[1]
+            )
+            if projection_a >= projection_b:
+                leader, follower = vehicle_a, vehicle_b
+            else:
+                leader, follower = vehicle_b, vehicle_a
+
+            if not self._has_reliable_history(leader, timestamp):
+                continue
+            if not self._has_reliable_history(follower, timestamp):
+                continue
+
+            metrics = self._pair_metrics(leader, follower, direction, timestamp)
+            if metrics["follower_along"] < REAR_END_MIN_FOLLOWER_SPEED:
+                continue
+            if metrics["closing"] < REAR_END_MIN_CLOSING:
+                continue
+            if metrics["lateral"] > REAR_END_LATERAL_FACTOR * metrics["scale"]:
+                continue
+            if metrics["longitudinal"] > REAR_END_GAP_FACTOR * metrics["scale"]:
+                continue
+
+            pre_start = timestamp - PRE_EVENT_WINDOW
+            follower_peak = self._max_speed_in_window(
+                follower["history"], pre_start, timestamp
+            )
+            if follower_peak < MIN_MOVING_SPEED:
+                continue
+
+            # The struck vehicle must actually be slow/stopped; a follower merely
+            # passing faster traffic is not a rear-end target.
+            leader_recent_speed = self._recent_stop_speed(leader, timestamp)
+            if leader_recent_speed > REAR_END_LEADER_MAX_SPEED:
+                continue
+
+            key = tuple(sorted((leader["track_id"], follower["track_id"])))
+            candidate = self.rear_end_candidates.get(key)
+            follower_decel = max(0.0, self._deceleration(follower["history"], timestamp))
+            leader_decel = max(0.0, self._deceleration(leader["history"], timestamp))
+            overlap = self.calculate_iou(leader["bbox"], follower["bbox"])
+
+            if candidate is None:
+                self.rear_end_candidates[key] = {
+                    "leader_id": leader["track_id"],
+                    "follower_id": follower["track_id"],
+                    "first_contact_time": timestamp,
+                    "last_contact_time": timestamp,
+                    "contact_frames": 1,
+                    "max_iou": overlap,
+                    "max_closing": metrics["closing"],
+                    "min_longitudinal": metrics["longitudinal"],
+                    "max_follower_decel": follower_decel,
+                    "max_leader_decel": leader_decel,
+                    "latest_leader_bbox": list(leader["bbox"]),
+                    "latest_follower_bbox": list(follower["bbox"]),
+                }
+            else:
+                # Keep the originally observed leader/follower roles; if the
+                # follower passes the leader this is an overtake, not a crash.
+                candidate["last_contact_time"] = timestamp
+                candidate["contact_frames"] += 1
+                candidate["max_iou"] = max(candidate["max_iou"], overlap)
+                candidate["max_closing"] = max(candidate["max_closing"], metrics["closing"])
+                candidate["min_longitudinal"] = min(
+                    candidate["min_longitudinal"], metrics["longitudinal"]
+                )
+                candidate["max_follower_decel"] = max(
+                    candidate["max_follower_decel"], follower_decel
+                )
+                candidate["max_leader_decel"] = max(
+                    candidate["max_leader_decel"], leader_decel
+                )
+                candidate["latest_leader_bbox"] = list(leader["bbox"])
+                candidate["latest_follower_bbox"] = list(follower["bbox"])
+
+        # 2) Confirm, reject overtakes, or expire candidates.
+        for key in list(self.rear_end_candidates):
+            candidate = self.rear_end_candidates[key]
+            leader = vehicle_by_id.get(candidate["leader_id"])
+            follower = vehicle_by_id.get(candidate["follower_id"])
+
+            if leader is not None and follower is not None:
+                direction = self._pair_direction(leader, follower, timestamp)
+                if direction is not None:
+                    metrics = self._pair_metrics(leader, follower, direction, timestamp)
+                    candidate["latest_leader_bbox"] = list(leader["bbox"])
+                    candidate["latest_follower_bbox"] = list(follower["bbox"])
+                    # Follower clearly moved ahead of the leader -> normal pass.
+                    if metrics["longitudinal"] < -0.6 * metrics["scale"]:
+                        self.rear_end_candidates.pop(key, None)
+                        continue
+
+            contact_ok = candidate["contact_frames"] >= REAR_END_MIN_CONTACT_FRAMES
+            leader_recent = (
+                self._recent_stop_speed(leader, timestamp) if leader is not None else 0.0
+            )
+            follower_recent = (
+                self._recent_stop_speed(follower, timestamp)
+                if follower is not None
+                else 0.0
+            )
+
+            impact = False
+            if leader is not None and follower is not None:
+                max_decel = max(
+                    candidate["max_follower_decel"], candidate["max_leader_decel"]
+                )
+                if max_decel >= REAR_END_MIN_DECEL:
+                    impact = True
+                elif (
+                    follower_recent <= REAR_END_SLOW_SPEED
+                    and leader_recent <= REAR_END_SLOW_SPEED
+                ):
+                    impact = True
+            else:
+                # A track lost right at impact is common for rear-end crashes
+                # (the struck vehicle is occluded or the tracker drops it).
+                lost_recently = (
+                    timestamp - candidate["last_contact_time"] <= POST_EVENT_WINDOW
+                )
+                max_decel = max(
+                    candidate["max_follower_decel"], candidate["max_leader_decel"]
+                )
+                if lost_recently and max_decel >= REAR_END_MIN_DECEL:
+                    impact = True
+
+            if contact_ok and impact and candidate["max_closing"] >= REAR_END_MIN_CLOSING:
+                union_box = self._union_bbox(
+                    candidate["latest_leader_bbox"], candidate["latest_follower_bbox"]
+                )
+                iou_norm = min(candidate["max_iou"] / max(COLLISION_IOU, 0.2), 1.0)
+                closing_norm = min(
+                    candidate["max_closing"] / (MIN_MOVING_SPEED * 3), 1.0
+                )
+                max_decel = max(
+                    candidate["max_follower_decel"], candidate["max_leader_decel"]
+                )
+                decel_norm = min(max_decel / (REAR_END_MIN_DECEL * 2), 1.0)
+                score = 0.34 * iou_norm + 0.33 * closing_norm + 0.33 * decel_norm
+
+                event = self.create_event(
+                    "collision",
+                    [candidate["leader_id"], candidate["follower_id"]],
+                    score,
+                    union_box,
+                    timestamp,
+                )
+                if event:
+                    events.append(event)
+                self.rear_end_candidates.pop(key, None)
+                continue
+
+            if timestamp - candidate["last_contact_time"] > POST_EVENT_WINDOW:
+                self.rear_end_candidates.pop(key, None)
+
+        return events
+
     def detect_collisions(self, vehicles, timestamp):
         """Flag collisions: IoU >= threshold, >=1 moving pre-event, both stopped post-event."""
         events = []
@@ -234,6 +541,8 @@ class EventDetector:
 
         for key in expired_keys:
             self.collision_candidates.pop(key, None)
+
+        events.extend(self._detect_rear_end_collisions(vehicles, timestamp))
 
         return events
 

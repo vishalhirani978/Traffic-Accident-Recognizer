@@ -27,6 +27,96 @@ def point_history(points, start_time=0.0, dt=0.1):
     ]
 
 
+def integrate_positions(x0, speed_at, count, dt=0.1):
+    xs = [x0]
+    for i in range(1, count):
+        xs.append(xs[-1] + speed_at(i * dt) * dt)
+    return xs
+
+
+def simulate_frames(sequences, half_w=55, half_h=40, dt=0.1):
+    detector = EventDetector()
+    events = []
+    count = max(len(seq) for seq in sequences.values())
+    for i in range(count):
+        timestamp = i * dt
+        vehicles = []
+        for track_id, centers in sequences.items():
+            visible = centers[: i + 1]
+            if not visible:
+                continue
+            center = visible[-1]
+            bbox = [center[0] - half_w, center[1] - half_h, center[0] + half_w, center[1] + half_h]
+            history = [
+                {
+                    "timestamp": k * dt,
+                    "center": point,
+                    "bbox": [point[0] - 20, point[1] - 10, point[0] + 20, point[1] + 10],
+                    "class_id": 2,
+                }
+                for k, point in enumerate(visible)
+            ]
+            vehicles.append(make_vehicle(track_id, history, bbox, center=center))
+        events.extend(detector.detect_collisions(vehicles, timestamp))
+    return events
+
+
+def test_rear_end_collision_positive():
+    count = 45
+    leader_x = integrate_positions(320, lambda t: 30.0, count)
+
+    def follower_speed(t):
+        if t < 1.4:
+            return 140.0
+        if t < 1.8:
+            return 140.0 - (t - 1.4) / 0.4 * 85.0
+        return 55.0
+
+    follower_x = integrate_positions(90, follower_speed, count)
+    leader = [(x, 100.0) for x in leader_x]
+    follower = [(x, 104.0) for x in follower_x]
+
+    events = simulate_frames({10: leader, 20: follower})
+    collisions = [e for e in events if e["type"] == "collision"]
+    assert len(collisions) == 1, f"Expected one rear-end collision, got {events}"
+    assert collisions[0]["track_ids"] == [10, 20]
+    print("PASS Rear-end collision test | score:", round(collisions[0]["score"], 2))
+
+
+def test_rear_end_negative_slow_jitter():
+    count = 45
+    leader = [(1046.0 + (2 if i % 3 == 0 else -1), 126.0 + (i % 5) - 2) for i in range(count)]
+    follower = [(1053.0 + (i % 4) - 2, 188.0 - i * 1.0) for i in range(count)]
+
+    events = simulate_frames({30: leader, 31: follower})
+    collisions = [e for e in events if e["type"] == "collision"]
+    assert not collisions, f"Expected no collision for slow jittering pair, got {events}"
+    print("PASS Rear-end slow-jitter negative test")
+
+
+def test_rear_end_negative_adjacent_lane_pass():
+    count = 45
+    leader = [(x, 120.0) for x in integrate_positions(1000, lambda t: 35.0, count)]
+    follower = [(x, 165.0) for x in integrate_positions(880, lambda t: 110.0, count)]
+
+    events = simulate_frames({40: leader, 41: follower})
+    collisions = [e for e in events if e["type"] == "collision"]
+    assert not collisions, f"Expected no collision for adjacent-lane pass, got {events}"
+    print("PASS Rear-end adjacent-lane-pass negative test")
+
+
+def test_rear_end_negative_same_lane_overtake():
+    count = 45
+    leader = [(x, 100.0) for x in integrate_positions(600, lambda t: 90.0, count)]
+    follower = [(x, 102.0) for x in integrate_positions(480, lambda t: 150.0, count)]
+
+    events = simulate_frames({50: leader, 51: follower})
+    collisions = [e for e in events if e["type"] == "collision"]
+    assert not collisions, f"Expected no collision for same-lane overtake, got {events}"
+    print("PASS Rear-end same-lane-overtake negative test")
+
+
+
 def test_collision_positive():
     approach_a = [(40 + i * 5, 100) if i < 14 else (110, 100) for i in range(20)]
     approach_b = [(180 - i * 5, 105) if i < 14 else (110, 105) for i in range(20)]
@@ -124,6 +214,10 @@ def test_region_counting():
 def main():
     test_collision_positive()
     test_collision_negative_static()
+    test_rear_end_collision_positive()
+    test_rear_end_negative_slow_jitter()
+    test_rear_end_negative_adjacent_lane_pass()
+    test_rear_end_negative_same_lane_overtake()
     test_sudden_stop_positive()
     test_sudden_stop_negative_gradual_queue()
     test_abnormal_movement_positive()
